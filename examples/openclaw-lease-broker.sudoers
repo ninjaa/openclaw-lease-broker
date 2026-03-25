@@ -1,0 +1,1 @@
+openclaw ALL=(root) NOPASSWD: /usr/libexec/openclaw-lease-broker-helper exec --lease-id *

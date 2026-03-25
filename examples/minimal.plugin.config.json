@@ -1,0 +1,13 @@
+{
+  "plugins": {
+    "entries": {
+      "openclaw-lease-broker": {
+        "enabled": true,
+        "config": {
+          "approvalIntentModel": "openai/gpt-5.4-mini",
+          "approvalTtlSec": 900
+        }
+      }
+    }
+  }
+}

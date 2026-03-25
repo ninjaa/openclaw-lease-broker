@@ -1,0 +1,44 @@
+{
+  "name": "openclaw-lease-broker",
+  "version": "0.1.0",
+  "description": "OpenClaw-native exact sudo approval plugin with a bundled execution helper.",
+  "type": "module",
+  "main": "index.mjs",
+  "bin": {
+    "openclaw-lease-broker-helper": "./bin/openclaw-lease-broker-helper.mjs"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./openclaw.plugin.json": "./openclaw.plugin.json"
+  },
+  "files": [
+    "bin/",
+    "index.mjs",
+    "src/",
+    "examples/",
+    "README.md",
+    "SPEC.md",
+    "openclaw.plugin.json",
+    "package.json"
+  ],
+  "scripts": {
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "keywords": [
+    "openclaw",
+    "plugin",
+    "sudo",
+    "lease",
+    "approval",
+    "security"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.mjs"
+    ]
+  }
+}
