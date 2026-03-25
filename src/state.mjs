@@ -23,6 +23,22 @@ async function loadJsonArray(filePath) {
   }
 }
 
+async function loadJsonLines(filePath) {
+  try {
+    const raw = await fs.readFile(filePath, "utf8");
+    return raw
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return [];
+    }
+    throw error;
+  }
+}
+
 async function writeJsonAtomic(filePath, value) {
   const directory = path.dirname(filePath);
   await fs.mkdir(directory, { recursive: true });
@@ -230,6 +246,19 @@ export class JsonLeaseBrokerState {
     return clone(filterSessionRequests(snapshot.requests, sessionKey, states));
   }
 
+  async listPendingRequestsFresh() {
+    const snapshot = await this.loadSnapshot();
+    const pending = snapshot.requests
+      .filter((request) => request.state === "pending")
+      .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+    return clone(pending);
+  }
+
+  async getLatestSessionRequestFresh(sessionKey) {
+    const requests = await this.listSessionRequestsFresh(sessionKey, ["pending", "approved", "denied"]);
+    return requests[0];
+  }
+
   findSessionRequest(sessionKey, toolName, targetHash, states = ["pending", "approved", "denied"]) {
     return this.listSessionRequests(sessionKey, states).find(
       (request) => request.toolName === (toolName || "") && request.targetHash === targetHash,
@@ -278,6 +307,10 @@ export class JsonLeaseBrokerState {
     const event = this.createAuditEvent(eventType, details);
     await appendJsonLine(this.auditPath, event);
     return event;
+  }
+
+  async listAuditEventsFresh() {
+    return await loadJsonLines(this.auditPath);
   }
 
   noteSession(sessionKey, message) {
@@ -337,6 +370,10 @@ export class JsonLeaseBrokerState {
         targetHash,
         reason: String(reason || "").trim(),
         riskLevel: String(riskLevel || "").trim() || "high",
+        summary: "",
+        expectedEffect: "",
+        riskNote: "",
+        surpriseNote: "",
         state: "pending",
         lastIntentMessageHash: "",
         createdAt: now,
@@ -404,6 +441,18 @@ export class JsonLeaseBrokerState {
         result: lease,
       };
     });
+  }
+
+  async findLatestMatchingRequestFresh({
+    sessionKey,
+    toolName,
+    targetHash,
+    states = ["pending", "approved", "denied"],
+  }) {
+    const requests = await this.listSessionRequestsFresh(sessionKey, states);
+    return requests.find(
+      (request) => request.toolName === (toolName || "") && request.targetHash === targetHash,
+    );
   }
 
   async grantLease({ requestId, ttlSec, actor }) {
@@ -482,6 +531,39 @@ export class JsonLeaseBrokerState {
         result: request,
         auditEvents: [
           this.createAuditEvent("request_denied", {
+            requestId: request.requestId,
+            actor,
+          }),
+        ],
+      };
+    });
+  }
+
+  async annotateRequest(
+    requestId,
+    {
+      summary = "",
+      expectedEffect = "",
+      riskNote = "",
+      surpriseNote = "",
+      actor = "reviewd:annotate",
+    } = {},
+  ) {
+    return await this.withLockedState((snapshot) => {
+      const request = findRequestById(snapshot.requests, requestId);
+      if (!request) {
+        throw new Error(`unknown request: ${requestId}`);
+      }
+      request.summary = String(summary || "").trim();
+      request.expectedEffect = String(expectedEffect || "").trim();
+      request.riskNote = String(riskNote || "").trim();
+      request.surpriseNote = String(surpriseNote || "").trim();
+      request.updatedAt = this.now();
+      return {
+        changedRequests: true,
+        result: request,
+        auditEvents: [
+          this.createAuditEvent("request_annotated", {
             requestId: request.requestId,
             actor,
           }),

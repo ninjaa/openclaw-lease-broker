@@ -1,7 +1,7 @@
 {
   "id": "openclaw-lease-broker",
   "name": "OpenClaw Lease Broker",
-  "description": "OpenClaw-native exact sudo approval plugin with a bundled execution helper.",
+  "description": "OpenClaw plugin client for a root-owned privileged execution broker.",
   "version": "0.1.0",
   "configSchema": {
     "type": "object",
@@ -25,27 +25,11 @@
       "requireExplicitSudoPrefix": {
         "type": "boolean"
       },
-      "approvalIntentModel": {
+      "brokerSocketPath": {
         "type": "string",
         "minLength": 1
       },
-      "approvalTtlSec": {
-        "type": "integer",
-        "minimum": 1
-      },
-      "helperPath": {
-        "type": "string",
-        "minLength": 1
-      },
-      "helperInvoker": {
-        "type": "string",
-        "minLength": 1
-      },
-      "storeDir": {
-        "type": "string",
-        "minLength": 1
-      },
-      "auditFile": {
+      "brokerctlPath": {
         "type": "string",
         "minLength": 1
       }

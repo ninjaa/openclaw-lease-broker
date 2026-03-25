@@ -4,8 +4,8 @@
       "openclaw-lease-broker": {
         "enabled": true,
         "config": {
-          "approvalIntentModel": "openai/gpt-5.4-mini",
-          "approvalTtlSec": 900
+          "brokerSocketPath": "/run/openclaw-lease-broker/request.sock",
+          "brokerctlPath": "/usr/libexec/openclaw-lease-broker/openclaw-lease-brokerctl.mjs"
         }
       }
     }

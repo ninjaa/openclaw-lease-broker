@@ -1,0 +1,5 @@
+{
+  "brokerReviewSocketPath": "/run/openclaw-lease-broker/review.sock",
+  "pollIntervalMs": 5000,
+  "notifyCommand": []
+}

@@ -51,7 +51,7 @@ export function parseSupportedSudoCommand(command) {
 
   const match = sudoCommand.match(/^sudo(?:\s+-n)?(?:\s+--)?\s+([\s\S]+)$/);
   if (!match) {
-    throw new Error("supported helper execution requires plain `sudo <command>` or `sudo -n <command>`");
+    throw new Error("supported broker execution requires plain `sudo <command>` or `sudo -n <command>`");
   }
 
   const targetCommand = String(match[1] || "");
@@ -59,7 +59,7 @@ export function parseSupportedSudoCommand(command) {
     throw new Error("missing target command after sudo prefix");
   }
   if (targetCommand.trimStart().startsWith("-")) {
-    throw new Error("unsupported sudo option set for bundled helper");
+    throw new Error("unsupported sudo option set for lease broker");
   }
 
   return {

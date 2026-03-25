@@ -3,21 +3,27 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import plugin, { createLeaseBroker } from "../src/index.mjs";
-import { bundledHelperPath, normalizeConfig } from "../src/config.mjs";
-import { executeApprovedLease } from "../src/helper.mjs";
+import { bundledBrokerctlPath, normalizeConfig } from "../src/config.mjs";
+import { LeaseBrokerServer } from "../src/broker-server.mjs";
+import { BrokerClient } from "../src/broker-client.mjs";
+import { runReviewCycle } from "../src/reviewd.mjs";
 
-function createFakeApi({ pluginConfig = {}, stateDir }) {
+const execFileAsync = promisify(execFile);
+const brokerctlBinPath = fileURLToPath(
+  new URL("../bin/openclaw-lease-brokerctl.mjs", import.meta.url),
+);
+const installHostBinPath = fileURLToPath(
+  new URL("../bin/openclaw-lease-broker-install-host.mjs", import.meta.url),
+);
+
+function createFakeApi({ pluginConfig = {} } = {}) {
   const hooks = new Map();
   return {
     pluginConfig,
-    runtime: {
-      state: {
-        resolveStateDir() {
-          return stateDir;
-        },
-      },
-    },
     logger: {
       debug() {},
       info() {},
@@ -31,52 +37,43 @@ function createFakeApi({ pluginConfig = {}, stateDir }) {
   };
 }
 
-async function createTempStateDir() {
-  return await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-lease-broker-"));
+async function createTempDir() {
+  return await fs.mkdtemp(path.join(os.tmpdir(), "lease-broker-"));
 }
 
-async function writeHelperConfig(storeDir) {
-  const helperConfigPath = path.join(storeDir, "helper.json");
-  await fs.writeFile(helperConfigPath, `${JSON.stringify({ storeDir }, null, 2)}\n`, "utf8");
-  return helperConfigPath;
+async function createTestRuntime() {
+  const dir = await createTempDir();
+  const requestSocketPath = path.join(dir, "request.sock");
+  const reviewSocketPath = path.join(dir, "review.sock");
+  const storeDir = path.join(dir, "store");
+  const server = new LeaseBrokerServer({
+    requestSocketPath,
+    reviewSocketPath,
+    storeDir,
+    approvalTtlSec: 900,
+  });
+  await server.start();
+  const requester = new BrokerClient({ socketPath: requestSocketPath });
+  const reviewer = new BrokerClient({ socketPath: reviewSocketPath });
+  return {
+    dir,
+    requestSocketPath,
+    reviewSocketPath,
+    storeDir,
+    server,
+    requester,
+    reviewer,
+    async close() {
+      await server.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    },
+  };
 }
 
-async function seedPersistedSessionTranscript({
-  stateDir,
-  agentId = "main",
-  sessionKey,
-  sessionId = "sess-main",
-  assistantText,
-  userText,
-}) {
-  const sessionsDir = path.join(stateDir, "agents", agentId, "sessions");
-  await fs.mkdir(sessionsDir, { recursive: true });
-  await fs.writeFile(
-    path.join(sessionsDir, "sessions.json"),
-    `${JSON.stringify({ [sessionKey]: { sessionId } })}\n`,
-    "utf8",
-  );
-  const transcript = [
-    JSON.stringify({ type: "message", message: { role: "assistant", content: assistantText } }),
-    JSON.stringify({ type: "message", message: { role: "user", content: userText } }),
-  ].join("\n");
-  await fs.writeFile(path.join(sessionsDir, `${sessionId}.jsonl`), `${transcript}\n`, "utf8");
-}
-
-function extractHelperLeaseId(command) {
-  const match = String(command || "").match(/--lease-id '([^']+)'/);
-  assert.ok(match, `expected helper command to contain --lease-id: ${command}`);
-  return match[1];
-}
-
-async function readAuditEvents(storeDir) {
-  const auditPath = path.join(storeDir, "plugins", "openclaw-lease-broker", "audit.jsonl");
-  const raw = await fs.readFile(auditPath, "utf8");
-  return raw
-    .trim()
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
+async function getSingleRequest(runtime) {
+  const requests = await runtime.server.state.listRequestsFresh();
+  assert.equal(requests.length, 1);
+  return requests[0];
 }
 
 test("plugin exports expected shape", () => {
@@ -84,429 +81,322 @@ test("plugin exports expected shape", () => {
   assert.equal(typeof plugin.register, "function");
 });
 
-test("normalizeConfig applies helper-backed defaults", () => {
-  const config = normalizeConfig({}, "/tmp/openclaw-state");
+test("normalizeConfig applies broker-backed defaults", () => {
+  const config = normalizeConfig({});
   assert.deepEqual(config.interceptTools, ["exec", "exec_command"]);
   assert.deepEqual(config.commandFields, ["cmd", "command"]);
-  assert.equal(config.approvalTtlSec, 900);
-  assert.equal(config.approvalIntentModel, "");
-  assert.deepEqual(config.approvalIntentChoices, ["yes", "no", "unclear"]);
-  assert.equal(config.helperInvoker, "sudo");
-  assert.equal(config.helperPath, bundledHelperPath());
-  assert.match(config.storeDir, /openclaw-lease-broker$/);
+  assert.equal(config.brokerSocketPath, "/run/openclaw-lease-broker/request.sock");
+  assert.equal(config.brokerctlPath, bundledBrokerctlPath());
 });
 
-test("register wires core hooks", async () => {
-  const stateDir = await createTempStateDir();
-  const api = createFakeApi({ stateDir });
+test("register wires broker-facing hooks", async () => {
+  const api = createFakeApi();
   const broker = plugin.register(api);
   await broker.stateReady;
   assert.ok(api.hooks.get("before_tool_call"));
   assert.ok(api.hooks.get("after_tool_call"));
   assert.ok(api.hooks.get("before_prompt_build"));
   assert.ok(api.hooks.get("before_agent_start"));
-  assert.ok(api.hooks.get("before_message_write"));
+  assert.equal(typeof broker.applyApprovalIntent, "undefined");
   broker.dispose();
 });
 
 test("before_tool_call ignores non-sudo exec requests", async () => {
-  const stateDir = await createTempStateDir();
-  const broker = createLeaseBroker(createFakeApi({ stateDir }));
-  await broker.stateReady;
-  const result = await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: { cmd: "echo hello" },
-      toolCallId: "call-non-sudo",
-    },
-    { sessionKey: "session-non-sudo" },
-  );
-  assert.equal(result, undefined);
-  assert.equal(broker.state.listRequests().length, 0);
-  broker.dispose();
+  const runtime = await createTestRuntime();
+  try {
+    const broker = createLeaseBroker(
+      createFakeApi({
+        pluginConfig: {
+          brokerSocketPath: runtime.requestSocketPath,
+        },
+      }),
+    );
+    const result = await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "echo hello" },
+      },
+      { sessionKey: "session-non-sudo" },
+    );
+    assert.equal(result, undefined);
+    assert.equal((await runtime.server.state.listRequestsFresh()).length, 0);
+  } finally {
+    await runtime.close();
+  }
 });
 
 test("unsupported sudo option shapes are blocked early", async () => {
-  const stateDir = await createTempStateDir();
-  const broker = createLeaseBroker(createFakeApi({ stateDir }));
-  await broker.stateReady;
-
-  const result = await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: { cmd: "sudo -u root id" },
-      toolCallId: "call-unsupported-sudo",
-    },
-    { sessionKey: "session-unsupported" },
-  );
-
-  assert.equal(result?.block, true);
-  assert.match(result?.blockReason || "", /not supported by the bundled helper/i);
-  assert.equal(broker.state.listRequests().length, 0);
-  broker.dispose();
-});
-
-test("first sudo attempt blocks and stores exact target request state", async () => {
-  const stateDir = await createTempStateDir();
-  const broker = createLeaseBroker(createFakeApi({ stateDir }));
-  await broker.stateReady;
-
-  const result = await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: {
-        cmd: "sudo systemctl restart openclaw-gateway.service",
-        reason: "restart after config change",
-      },
-      toolCallId: "call-sudo-block",
-    },
-    { sessionKey: "session-sudo-block" },
-  );
-
-  assert.equal(result?.block, true);
-  assert.match(result?.blockReason || "", /approval required/i);
-
-  const request = broker.state.listRequests()[0];
-  assert.equal(request.state, "pending");
-  assert.equal(request.sudoCommand, "sudo systemctl restart openclaw-gateway.service");
-  assert.equal(request.targetCommand, "systemctl restart openclaw-gateway.service");
-  assert.equal(request.reason, "restart after config change");
-  broker.dispose();
-});
-
-test("approved retry is rewritten to the bundled helper invocation", async () => {
-  const stateDir = await createTempStateDir();
-  const broker = createLeaseBroker(createFakeApi({ stateDir }));
-  await broker.stateReady;
-
-  await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
-      toolCallId: "call-create-request",
-    },
-    { sessionKey: "session-grant" },
-  );
-  const request = broker.state.listRequests()[0];
-  await broker.grantExactLease({
-    requestId: request.requestId,
-    actor: "approver:user123",
-  });
-
-  const allowResult = await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
-      toolCallId: "call-helper-rewrite",
-    },
-    { sessionKey: "session-grant" },
-  );
-
-  assert.match(allowResult?.params?.cmd || "", /openclaw-lease-broker-helper\.mjs/);
-  assert.match(allowResult?.params?.cmd || "", /\bexec --lease-id\b/);
-  broker.dispose();
-});
-
-test("helper executes the stored exact target command and consumes the lease", async () => {
-  const stateDir = await createTempStateDir();
-  const broker = createLeaseBroker(createFakeApi({ stateDir }));
-  await broker.stateReady;
-  const helperConfigPath = await writeHelperConfig(broker.config.storeDir);
-
-  await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
-      toolCallId: "call-helper-request",
-    },
-    { sessionKey: "session-helper" },
-  );
-  const request = broker.state.listRequests()[0];
-  const lease = await broker.grantExactLease({
-    requestId: request.requestId,
-    actor: "approver:user123",
-  });
-
-  let executedCommand = "";
-  const exitCode = await executeApprovedLease(
-    { leaseId: lease.leaseId, helperConfigPath },
-    {
-      uid: 0,
-      runCommand(command) {
-        executedCommand = command;
-        return 0;
-      },
-    },
-  );
-
-  assert.equal(exitCode, 0);
-  assert.equal(executedCommand, "systemctl restart openclaw-gateway.service");
-  const updatedLease = await broker.state.getLeaseByIdFresh(lease.leaseId);
-  assert.equal(updatedLease?.state, "used");
-  broker.dispose();
-});
-
-test("helper atomically enforces single-use under concurrent execution attempts", async () => {
-  const stateDir = await createTempStateDir();
-  const broker = createLeaseBroker(createFakeApi({ stateDir }));
-  await broker.stateReady;
-  const helperConfigPath = await writeHelperConfig(broker.config.storeDir);
-
-  await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
-      toolCallId: "call-helper-race-request",
-    },
-    { sessionKey: "session-helper-race" },
-  );
-  const request = broker.state.listRequests()[0];
-  const lease = await broker.grantExactLease({
-    requestId: request.requestId,
-    actor: "approver:user123",
-  });
-
-  let executions = 0;
-  const runAttempt = () =>
-    executeApprovedLease(
-      { leaseId: lease.leaseId, helperConfigPath },
-      {
-        uid: 0,
-        async runCommand() {
-          executions += 1;
-          await new Promise((resolve) => setTimeout(resolve, 25));
-          return 0;
+  const runtime = await createTestRuntime();
+  try {
+    const broker = createLeaseBroker(
+      createFakeApi({
+        pluginConfig: {
+          brokerSocketPath: runtime.requestSocketPath,
         },
-      },
+      }),
     );
 
-  const results = await Promise.allSettled([runAttempt(), runAttempt()]);
-  const fulfilled = results.filter((result) => result.status === "fulfilled");
-  const rejected = results.filter((result) => result.status === "rejected");
+    const result = await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "sudo -u root id" },
+      },
+      { sessionKey: "session-unsupported" },
+    );
 
-  assert.equal(fulfilled.length, 1);
-  assert.equal(rejected.length, 1);
-  assert.equal(executions, 1);
-  assert.match(rejected[0]?.reason?.message || "", /lease is not active/i);
-
-  const updatedLease = await broker.state.getLeaseByIdFresh(lease.leaseId);
-  assert.equal(updatedLease?.state, "used");
-  broker.dispose();
+    assert.equal(result?.block, true);
+    assert.match(result?.blockReason || "", /not supported by the lease broker/i);
+    assert.equal((await runtime.server.state.listRequestsFresh()).length, 0);
+  } finally {
+    await runtime.close();
+  }
 });
 
-test("after_tool_call is audit-only for approved helper-backed runs", async () => {
-  const stateDir = await createTempStateDir();
-  const broker = createLeaseBroker(createFakeApi({ stateDir }));
-  await broker.stateReady;
-
-  await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
-      toolCallId: "call-audit-request",
-    },
-    { sessionKey: "session-audit" },
-  );
-  const request = broker.state.listRequests()[0];
-  const lease = await broker.grantExactLease({
-    requestId: request.requestId,
-    actor: "approver:user123",
-  });
-
-  const allowResult = await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
-      toolCallId: "call-audit-observed",
-    },
-    { sessionKey: "session-audit" },
-  );
-  assert.match(allowResult?.params?.cmd || "", /\bexec --lease-id\b/);
-
-  await broker.onAfterToolCall({
-    toolCallId: "call-audit-observed",
-    toolName: "exec_command",
-    params: allowResult?.params || {},
-    result: { code: 0 },
-  });
-
-  const updatedLease = broker.state.getLeaseById(lease.leaseId);
-  assert.equal(updatedLease?.state, "active");
-
-  const auditEvents = await readAuditEvents(stateDir);
-  assert.equal(auditEvents.at(-1)?.eventType, "approved_tool_result_observed");
-  broker.dispose();
-});
-
-test("applyApprovalIntent with no denies the pending request and surfaces context", async () => {
-  const stateDir = await createTempStateDir();
-  const broker = createLeaseBroker(createFakeApi({ stateDir }));
-  await broker.stateReady;
-
-  await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
-      toolCallId: "call-deny-request",
-    },
-    { sessionKey: "session-deny" },
-  );
-  const request = broker.state.listRequests()[0];
-
-  await broker.applyApprovalIntent({
-    requestId: request.requestId,
-    intent: "no",
-    actor: "approver:user456",
-  });
-
-  const updatedRequest = broker.state.getRequestById(request.requestId);
-  assert.equal(updatedRequest?.state, "denied");
-
-  const promptResult = await broker.onBeforePromptBuild({}, { sessionKey: "session-deny" });
-  assert.match(promptResult?.prependContext || "", /approval denial/i);
-  assert.match(promptResult?.prependContext || "", /Denied command: sudo systemctl restart openclaw-gateway\.service/i);
-  broker.dispose();
-});
-
-test("before_prompt_build can auto-grant from a trusted user reply in live messages", async () => {
-  const stateDir = await createTempStateDir();
-  const broker = createLeaseBroker(createFakeApi({ stateDir }), {
-    reviewApprovalIntent({ replyText }) {
-      return replyText === "yes" ? "yes" : "unclear";
-    },
-  });
-  await broker.stateReady;
-
-  await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
-      toolCallId: "call-live-message-request",
-    },
-    { sessionKey: "session-live", agentId: "main" },
-  );
-
-  const promptResult = await broker.onBeforePromptBuild(
-    {
-      messages: [
-        {
-          role: "assistant",
-          content:
-            "[openclaw-lease-broker] approval required before running sudo command. Retry only after approval.",
+test("first sudo attempt blocks and broker stores pending request state", async () => {
+  const runtime = await createTestRuntime();
+  try {
+    const broker = createLeaseBroker(
+      createFakeApi({
+        pluginConfig: {
+          brokerSocketPath: runtime.requestSocketPath,
         },
-        { role: "user", content: "yes" },
-      ],
-    },
-    { sessionKey: "session-live", agentId: "main" },
-  );
+      }),
+    );
 
-  assert.match(promptResult?.prependContext || "", /recorded approval/i);
+    const result = await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: {
+          cmd: "sudo systemctl restart openclaw-gateway.service",
+          reason: "restart after config change",
+        },
+      },
+      { sessionKey: "session-sudo-block" },
+    );
 
-  const allowResult = await broker.onBeforeToolCall(
-    {
-      toolName: "exec_command",
-      params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
-      toolCallId: "call-live-message-retry",
-    },
-    { sessionKey: "session-live", agentId: "main" },
-  );
-  assert.match(allowResult?.params?.cmd || "", /\bexec --lease-id\b/);
-  broker.dispose();
+    assert.equal(result?.block, true);
+    assert.match(result?.blockReason || "", /approval required/i);
+
+    const request = await getSingleRequest(runtime);
+    assert.equal(request.state, "pending");
+    assert.equal(request.sudoCommand, "sudo systemctl restart openclaw-gateway.service");
+    assert.equal(request.targetCommand, "systemctl restart openclaw-gateway.service");
+    assert.equal(request.reason, "restart after config change");
+  } finally {
+    await runtime.close();
+  }
 });
 
-test("before_agent_start prefers the current prompt reply over stale cached user text", async () => {
-  const stateDir = await createTempStateDir();
-  const broker = createLeaseBroker(createFakeApi({ stateDir }), {
-    reviewApprovalIntent({ replyText }) {
-      return replyText === "yes" ? "yes" : "unclear";
-    },
-  });
-  await broker.stateReady;
+test("reviewd annotates pending requests with human-readable explanation", async () => {
+  const runtime = await createTestRuntime();
+  try {
+    const broker = createLeaseBroker(
+      createFakeApi({
+        pluginConfig: {
+          brokerSocketPath: runtime.requestSocketPath,
+        },
+      }),
+    );
 
-  await broker.onBeforeToolCall(
-    {
-      toolName: "exec",
-      params: { command: "sudo -n true" },
-      toolCallId: "call-legacy-stale-request",
-    },
-    { sessionKey: "session-legacy-stale", agentId: "main" },
-  );
-
-  await broker.onBeforeMessageWrite(
-    {
-      message: {
-        role: "assistant",
-        content: [
-          {
-            type: "text",
-            text: "[openclaw-lease-broker] approval required before running sudo command. Retry only after approval.",
-          },
-        ],
+    await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
       },
-    },
-    { sessionKey: "session-legacy-stale", agentId: "main" },
-  );
+      { sessionKey: "session-reviewd" },
+    );
 
-  await broker.onBeforeMessageWrite(
-    {
-      message: {
-        role: "user",
-        content: [{ type: "text", text: "Run sudo -n true exactly once. Do not explain first." }],
-      },
-    },
-    { sessionKey: "session-legacy-stale", agentId: "main" },
-  );
+    const [annotated] = await runReviewCycle({
+      reviewSocketPath: runtime.reviewSocketPath,
+    });
 
-  const promptResult = await broker.onBeforeAgentStart(
-    {
-      prompt: "yes",
-      messages: [],
-    },
-    { sessionKey: "session-legacy-stale", agentId: "main" },
-  );
+    assert.match(annotated.summary || "", /systemctl restart/i);
+    assert.match(annotated.expectedEffect || "", /systemd/i);
 
-  assert.match(promptResult?.prependContext || "", /recorded approval/i);
-  const request = broker.state.listRequests()[0];
-  assert.equal(request?.state, "approved");
-  broker.dispose();
+    const prompt = await broker.onBeforePromptBuild({}, { sessionKey: "session-reviewd" });
+    assert.match(prompt?.prependContext || "", /Summary:/i);
+    assert.match(prompt?.prependContext || "", /operator review is pending/i);
+  } finally {
+    await runtime.close();
+  }
 });
 
-test("before_tool_call can auto-grant from persisted session transcript on retry", async () => {
-  const stateDir = await createTempStateDir();
-  const broker = createLeaseBroker(createFakeApi({ stateDir }), {
-    reviewApprovalIntent({ replyText }) {
-      return replyText === "yes" ? "yes" : "unclear";
-    },
-  });
-  await broker.stateReady;
+test("approved retry is rewritten to brokerctl exec", async () => {
+  const runtime = await createTestRuntime();
+  try {
+    const broker = createLeaseBroker(
+      createFakeApi({
+        pluginConfig: {
+          brokerSocketPath: runtime.requestSocketPath,
+        },
+      }),
+    );
 
-  await broker.onBeforeToolCall(
-    {
+    await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "sudo echo root-ok" },
+      },
+      { sessionKey: "session-approved" },
+    );
+    const request = await getSingleRequest(runtime);
+    await runtime.reviewer.request("approve_request", {
+      requestId: request.requestId,
+      actor: "reviewer:test",
+    });
+
+    const allowResult = await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "sudo echo root-ok" },
+        toolCallId: "call-approved",
+      },
+      { sessionKey: "session-approved" },
+    );
+
+    assert.match(allowResult?.params?.cmd || "", /openclaw-lease-brokerctl\.mjs/);
+    assert.match(allowResult?.params?.cmd || "", /\bexec\b/);
+    assert.match(allowResult?.params?.cmd || "", /--lease-id/);
+    assert.match(allowResult?.params?.cmd || "", /--session-key/);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("brokerctl exec streams command output and consumes the lease", async () => {
+  const runtime = await createTestRuntime();
+  try {
+    const sessionKey = "session-exec";
+    await runtime.requester.request("submit_request", {
+      sessionKey,
       toolName: "exec_command",
-      params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
-      toolCallId: "call-transcript-request",
-    },
-    { sessionKey: "session-transcript", agentId: "main" },
+      rawCommand: "sudo echo broker-ok",
+      sudoCommand: "sudo echo broker-ok",
+      targetCommand: "echo broker-ok",
+      targetHash: "sha256:test",
+      reason: "",
+      riskLevel: "high",
+    });
+    const request = await getSingleRequest(runtime);
+    const approval = await runtime.reviewer.request("approve_request", {
+      requestId: request.requestId,
+      actor: "reviewer:test",
+    });
+
+    const { stdout } = await execFileAsync(process.execPath, [
+      brokerctlBinPath,
+      "exec",
+      "--socket",
+      runtime.requestSocketPath,
+      "--lease-id",
+      approval.lease.leaseId,
+      "--session-key",
+      sessionKey,
+    ]);
+
+    assert.match(stdout, /broker-ok/);
+    const lease = await runtime.server.state.getLeaseByIdFresh(approval.lease.leaseId);
+    assert.equal(lease?.state, "used");
+
+    const audit = await runtime.reviewer.request("get_audit", { limit: 10 });
+    assert.equal(audit.at(-1)?.eventType, "approved_tool_result_observed");
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("denied request stays blocked on retry", async () => {
+  const runtime = await createTestRuntime();
+  try {
+    const broker = createLeaseBroker(
+      createFakeApi({
+        pluginConfig: {
+          brokerSocketPath: runtime.requestSocketPath,
+        },
+      }),
+    );
+
+    await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "sudo echo nope" },
+      },
+      { sessionKey: "session-denied" },
+    );
+    const request = await getSingleRequest(runtime);
+    await runtime.reviewer.request("deny_request", {
+      requestId: request.requestId,
+      actor: "reviewer:test",
+    });
+
+    const retry = await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "sudo echo nope" },
+      },
+      { sessionKey: "session-denied" },
+    );
+
+    assert.equal(retry?.block, true);
+    assert.match(retry?.blockReason || "", /denied/i);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("broker unavailable fails closed", async () => {
+  const broker = createLeaseBroker(
+    createFakeApi({
+      pluginConfig: {
+        brokerSocketPath: "/tmp/does-not-exist/request.sock",
+      },
+    }),
   );
 
-  await seedPersistedSessionTranscript({
-    stateDir,
-    agentId: "main",
-    sessionKey: "session-transcript",
-    assistantText:
-      "[openclaw-lease-broker] approval required before running sudo command. Retry only after approval.",
-    userText: "yes",
-  });
-
-  const allowResult = await broker.onBeforeToolCall(
+  const result = await broker.onBeforeToolCall(
     {
       toolName: "exec_command",
-      params: { cmd: "sudo systemctl restart openclaw-gateway.service" },
-      toolCallId: "call-transcript-retry",
+      params: { cmd: "sudo echo hello" },
     },
-    { sessionKey: "session-transcript", agentId: "main" },
+    { sessionKey: "session-broker-down" },
   );
 
-  assert.match(allowResult?.params?.cmd || "", /\bexec --lease-id\b/);
-  broker.dispose();
+  assert.equal(result?.block, true);
+  assert.match(result?.blockReason || "", /broker unavailable/i);
+});
+
+test("host bootstrap installer writes broker assets under a prefix", async () => {
+  const prefix = await createTempDir();
+  try {
+    await execFileAsync(process.execPath, [
+      installHostBinPath,
+      "--prefix",
+      prefix,
+    ]);
+
+    const brokerConfig = await fs.readFile(
+      path.join(prefix, "etc", "openclaw-lease-broker", "broker.json"),
+      "utf8",
+    );
+    const reviewdUnit = await fs.readFile(
+      path.join(prefix, "etc", "systemd", "system", "openclaw-lease-reviewd.service"),
+      "utf8",
+    );
+    const brokerdBin = await fs.stat(
+      path.join(
+        prefix,
+        "usr",
+        "libexec",
+        "openclaw-lease-broker",
+        "bin",
+        "openclaw-lease-brokerd.mjs",
+      ),
+    );
+
+    assert.match(brokerConfig, /requestSocketPath/);
+    assert.match(reviewdUnit, /openclaw-lease-reviewd\.mjs/);
+    assert.equal(brokerdBin.isFile(), true);
+  } finally {
+    await fs.rm(prefix, { recursive: true, force: true });
+  }
 });

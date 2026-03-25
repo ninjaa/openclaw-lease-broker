@@ -1,0 +1,7 @@
+{
+  "requestSocketPath": "/run/openclaw-lease-broker/request.sock",
+  "reviewSocketPath": "/run/openclaw-lease-broker/review.sock",
+  "storeDir": "/var/lib/openclaw-lease-broker",
+  "auditFile": "audit.jsonl",
+  "approvalTtlSec": 900
+}

@@ -1,8 +1,16 @@
 # OpenClaw Lease Broker
 
-OpenClaw-native plugin for exact human-approved `sudo` execution through a bundled helper.
+OpenClaw-native privileged execution broker for occasional human-approved admin actions.
 
-The plugin intercepts explicit `sudo` attempts, records one pending exact request, resolves a trusted human reply as `yes | no | unclear`, and on approval rewrites the retry to a bundled helper invocation. The helper validates and consumes the lease, then runs the stored exact target command with inherited stdio so OpenClaw sees the real stdout, stderr, and exit code.
+The target product shape is:
+
+- OpenClaw plugin client running unprivileged as the runtime user
+- root-owned local broker daemon as the only approval and execution authority
+- local admin CLI for manual approve / deny / revoke
+- `reviewd` as the standard operator-facing explainer / review process
+- optional transports such as Mattermost behind `reviewd`
+
+The source of truth is [SPEC.md](./SPEC.md).
 
 ## Mental Model
 
@@ -10,108 +18,81 @@ The plugin intercepts explicit `sudo` attempts, records one pending exact reques
 Agent asks to run: sudo systemctl restart openclaw-gateway.service
         |
         v
-before_tool_call detects explicit sudo and exact target command
+plugin detects explicit sudo and submits exact request to broker
         |
         v
-No active exact lease? Block and store one pending request
+no exact approval yet -> block and record pending request
         |
         v
-A trusted human reply is resolved as yes / no / unclear
+human approves outside OpenClaw
         |
         v
-yes -> grant one exact single-use lease
-no -> deny and keep blocked
-unclear -> stay pending
+broker grants one exact single-use lease
         |
         v
-Agent retries the exact sudo command once
+agent retries the exact sudo command
         |
         v
-before_tool_call rewrites it to:
-sudo <helperPath> exec --lease-id <leaseId>
+plugin asks broker to execute approved lease
         |
         v
-helper validates and atomically consumes the lease
+broker validates, consumes, and runs the stored exact command as root
         |
         v
-helper runs the stored exact target command as root
-        |
-        v
-stdout/stderr/exit code flow through the normal exec tool
-        |
-        v
-after_tool_call records audit metadata only
+stdout/stderr/exit code flow back through normal OpenClaw tool execution
 ```
 
-## Public Contract
+## Install Shape
 
-- The public repo defines the plugin, the bundled helper, the exact-match approval contract, and the lock-backed JSON state model.
-- The public repo does not hard-code Mattermost, pod topology, or deployment secrets.
-- Approval transport is in-session first. Optional transports such as Mattermost belong behind the core contract.
-- Deployment-specific runbooks and smoke notes still belong in the sibling `openclaw-lease-broker-ops` repo.
+This is not a plugin-only security feature.
 
-## What Ships Here
+There are two install steps:
 
-The public repo now ships:
+1. Install the unprivileged OpenClaw plugin package.
+2. Run a one-time host bootstrap as `root`, for example `openclaw-lease-broker-install-host`, to install the broker daemon, `reviewd`, CLI, sockets, and root-owned state.
 
-1. Exact `sudo` interception on `exec` and `exec_command`.
-2. Pending request / lease state plus lock-backed JSON audit log.
-3. Scanner-style `yes | no | unclear` approval intent resolution.
-4. A bundled helper CLI that executes approved commands through normal OpenClaw tool flow.
-5. Sample helper config and sample sudoers wiring under [`examples/`](./examples).
+If only the plugin is installed, protected requests must fail closed with a clear “broker unavailable; host bootstrap required” message.
 
-What remains separate:
+## Operator UX
 
-- approval / notification adapters such as Mattermost
-- per-environment helper install paths and host-specific config
-- ops-only runbooks and smoke procedures
+Nontechnical operators should not be asked to approve raw shell blindly.
 
-## MVP Trust Model
+`reviewd` is responsible for presenting:
 
-This MVP assumes the OpenClaw runtime Unix user is trusted. It prevents unapproved privileged execution by the agent and keeps approvals exact and auditable, but it is not a hard local-user containment boundary if the helper validates runtime-owned state.
+- the exact command
+- a plain-English summary of what it does
+- expected effect
+- likely risk
+- a “safe vs surprising” note
 
-Plugin and helper mutations are serialized with a local state lock so helper-side single-use consume stays authoritative even though the store is still JSON for MVP.
+That explanation should usually come from model-assisted review. If model inference is unavailable, `reviewd` must fall back to a deterministic summary so the operator is never left with only raw shell text.
 
-## Approval Transport
+## Trust Model
 
-Core approval stays in-session first. Optional transport adapters may submit explicit approval decisions into the broker, but Mattermost is one optional adapter, not the product identity.
+The design goal is:
 
-## Reflection Summary
+- `openclaw` may request
+- `openclaw` may not approve
+- `openclaw` may not mint privileged authority
+- only the broker executes as root
 
-An optional LLM-generated reflection may summarize what is being asked, expected effect, and likely risk for a human approver. It is advisory-only. It must not alter the exact command, lease scope, helper validation, or the `yes | no | unclear` contract.
+If `reviewd` uses model inference, it should get its own secret projection from the same source of truth as OpenClaw. The broker itself should not have provider keys.
 
-## Helper Wiring
+## Scope
 
-The plugin rewrites approved retries to the bundled helper path from plugin config. The helper itself reads its authoritative config from a fixed helper config file, not from unprivileged CLI payload.
+Public core:
 
-Example helper config:
+- plugin client
+- broker daemon
+- reviewd
+- broker CLI
+- exact single-use approvals
+- manual approve / deny / revoke
 
-```json
-{
-  "storeDir": "/home/openclaw/.openclaw/plugins/openclaw-lease-broker"
-}
-```
+Optional next layer:
 
-See [helper.config.json](./examples/helper.config.json) and [openclaw-lease-broker.sudoers](./examples/openclaw-lease-broker.sudoers) for install-time examples.
+- Mattermost or other transports
+- `yes | no | unclear` parsing outside OpenClaw
+- richer model-assisted explanation and routing
 
-## Minimal Plugin Config
-
-```json
-{
-  "plugins": {
-    "entries": {
-      "openclaw-lease-broker": {
-        "enabled": true,
-        "config": {
-          "approvalIntentModel": "openai/gpt-5.4-mini",
-          "approvalTtlSec": 900
-        }
-      }
-    }
-  }
-}
-```
-
-`helperPath` defaults to the bundled helper inside the installed plugin package. `helperInvoker` defaults to `sudo`.
-
-See [SPEC.md](./SPEC.md) for the full contract and [minimal.plugin.config.json](./examples/minimal.plugin.config.json) for the same plugin config as a file.
+See [SPEC.md](./SPEC.md) for the full contract and rollout plan.
