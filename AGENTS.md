@@ -62,6 +62,14 @@ When editing this repo, preserve these current design decisions unless the user 
 - Keep the public config surface minimal: `commandFields`, `requireExplicitSudoPrefix`, `approvalIntentModel`, `approvalTtlSec`, `storeDir`, and `auditFile`.
 - If `openclaw-scanner` or `openclaw-security-plugin` is also installed, avoid double-approval ownership for `sudo` `exec_command` paths.
 
+### Release Gate
+
+Do not publish this package to npm until these are addressed:
+
+- Add real peer-credential authorization on the broker sockets. File mode alone is not enough. In particular, `exec_lease` must verify the caller UID instead of trusting any process that can reach `request.sock`.
+- Stop exposing `leaseId` and `sessionKey` in process arguments during broker execution. Move that handoff off the command line before treating the package as release-ready.
+- Update the real deployment consumer to install from package/bin resolution instead of the source-tree fallback currently used by `dev-security` `stackctl-core`. Publishing should have an actual consumer before cutting a public npm release.
+
 ---
 
 ## VPS Environment
