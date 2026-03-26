@@ -2,9 +2,12 @@
 
 import fs from "node:fs/promises";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+const execFileAsync = promisify(execFile);
 
 function parseArgs(argv = process.argv.slice(2)) {
   const args = [...argv];
@@ -15,6 +18,9 @@ function parseArgs(argv = process.argv.slice(2)) {
     systemdDir: "",
     stateDir: "",
     reviewStateFile: "",
+    requesterUser: "openclaw",
+    requesterUid: "",
+    requesterGid: "",
     reviewUser: "root",
     reviewTransport: "mattermost",
     reviewMattermostBaseUrl: "",
@@ -47,6 +53,15 @@ function parseArgs(argv = process.argv.slice(2)) {
         break;
       case "--review-state-file":
         parsed.reviewStateFile = String(args.shift() || "").trim();
+        break;
+      case "--requester-user":
+        parsed.requesterUser = String(args.shift() || "").trim() || "openclaw";
+        break;
+      case "--requester-uid":
+        parsed.requesterUid = String(args.shift() || "").trim();
+        break;
+      case "--requester-gid":
+        parsed.requesterGid = String(args.shift() || "").trim();
         break;
       case "--review-user":
         parsed.reviewUser = String(args.shift() || "").trim() || "root";
@@ -89,7 +104,7 @@ function resolveUnderPrefix(prefix, absoluteLikePath) {
   return path.join(normalizedPrefix, normalized.slice(1));
 }
 
-function brokerConfigText(stateDir) {
+function brokerConfigText(stateDir, requesterUid, requesterGid) {
   return `${JSON.stringify(
     {
       requestSocketPath: "/run/openclaw-lease-broker/request.sock",
@@ -97,6 +112,8 @@ function brokerConfigText(stateDir) {
       storeDir: stateDir,
       auditFile: "audit.jsonl",
       approvalTtlSec: 900,
+      requesterUid,
+      requesterGid,
     },
     null,
     2,
@@ -179,6 +196,28 @@ async function copyRuntimeTree(targetRoot) {
   await fs.copyFile(path.join(repoRoot, "package.json"), path.join(targetRoot, "package.json"));
 }
 
+async function resolveNumericId(flagValue, flagName, user, idFlag) {
+  const normalized = String(flagValue || "").trim();
+  if (normalized) {
+    const parsed = Number(normalized);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      throw new Error(`${flagName} must be a non-negative integer`);
+    }
+    return parsed;
+  }
+
+  const normalizedUser = String(user || "").trim();
+  if (!normalizedUser) {
+    throw new Error(`missing ${flagName} and requester user`);
+  }
+  const { stdout } = await execFileAsync("id", [idFlag, normalizedUser]);
+  const parsed = Number(String(stdout || "").trim());
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`failed to resolve ${flagName} for ${normalizedUser}`);
+  }
+  return parsed;
+}
+
 async function main() {
   const args = parseArgs();
   const libexecDir =
@@ -189,6 +228,18 @@ async function main() {
   const reviewStateFile =
     args.reviewStateFile ||
     resolveUnderPrefix(args.prefix, "/var/lib/openclaw-lease-broker/reviewd/reviewd-state.json");
+  const requesterUid = await resolveNumericId(
+    args.requesterUid,
+    "requester uid",
+    args.requesterUser,
+    "-u",
+  );
+  const requesterGid = await resolveNumericId(
+    args.requesterGid,
+    "requester gid",
+    args.requesterUser,
+    "-g",
+  );
 
   const plan = {
     libexecDir,
@@ -196,6 +247,8 @@ async function main() {
     systemdDir,
     stateDir,
     reviewStateFile,
+    requesterUid,
+    requesterGid,
     reviewUser: args.reviewUser,
     reviewTransport: args.reviewTransport,
   };
@@ -211,7 +264,11 @@ async function main() {
   await ensureDir(path.dirname(reviewStateFile));
   await copyRuntimeTree(libexecDir);
 
-  await fs.writeFile(path.join(configDir, "broker.json"), brokerConfigText(stateDir), "utf8");
+  await fs.writeFile(
+    path.join(configDir, "broker.json"),
+    brokerConfigText(stateDir, requesterUid, requesterGid),
+    "utf8",
+  );
   await fs.writeFile(
     path.join(configDir, "reviewd.json"),
     reviewdConfigText({

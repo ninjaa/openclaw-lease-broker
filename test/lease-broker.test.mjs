@@ -51,6 +51,8 @@ async function createTestRuntime() {
     reviewSocketPath,
     storeDir,
     approvalTtlSec: 900,
+    requesterUid: process.getuid(),
+    requesterGid: process.getgid(),
   });
   await server.start();
   const requester = new BrokerClient({ socketPath: requestSocketPath });
@@ -461,7 +463,7 @@ test("approved retry is rewritten to brokerctl exec", async () => {
       { sessionKey: "session-approved" },
     );
     const request = await getSingleRequest(runtime);
-    await runtime.reviewer.request("approve_request", {
+    const approval = await runtime.reviewer.request("approve_request", {
       requestId: request.requestId,
       actor: "reviewer:test",
     });
@@ -477,42 +479,66 @@ test("approved retry is rewritten to brokerctl exec", async () => {
 
     assert.match(allowResult?.params?.cmd || "", /openclaw-lease-brokerctl\.mjs/);
     assert.match(allowResult?.params?.cmd || "", /\bexec\b/);
-    assert.match(allowResult?.params?.cmd || "", /--lease-id/);
-    assert.match(allowResult?.params?.cmd || "", /--session-key/);
+    assert.match(allowResult?.params?.cmd || "", /--auth-file/);
+    assert.doesNotMatch(allowResult?.params?.cmd || "", /--lease-id/);
+    assert.doesNotMatch(allowResult?.params?.cmd || "", /--session-key/);
+    assert.doesNotMatch(allowResult?.params?.cmd || "", new RegExp(approval.lease.leaseId));
   } finally {
     await runtime.close();
   }
 });
 
-test("brokerctl exec streams command output and consumes the lease", async () => {
+test("brokerctl exec auth file hides identifiers from argv and consumes the lease", async () => {
   const runtime = await createTestRuntime();
   try {
     const sessionKey = "session-exec";
-    await runtime.requester.request("submit_request", {
-      sessionKey,
-      toolName: "exec_command",
-      rawCommand: "sudo echo broker-ok",
-      sudoCommand: "sudo echo broker-ok",
-      targetCommand: "echo broker-ok",
-      targetHash: "sha256:test",
-      reason: "",
-      riskLevel: "high",
-    });
+    const broker = createLeaseBroker(
+      createFakeApi({
+        pluginConfig: {
+          brokerSocketPath: runtime.requestSocketPath,
+        },
+      }),
+    );
+
+    await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "sudo echo broker-ok" },
+      },
+      { sessionKey },
+    );
     const request = await getSingleRequest(runtime);
     const approval = await runtime.reviewer.request("approve_request", {
       requestId: request.requestId,
       actor: "reviewer:test",
     });
 
+    const allowResult = await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "sudo echo broker-ok" },
+      },
+      { sessionKey },
+    );
+    const commandString = String(allowResult?.params?.cmd || "");
+    assert.match(commandString, /--auth-file/);
+    assert.doesNotMatch(commandString, new RegExp(approval.lease.leaseId));
+    assert.doesNotMatch(commandString, new RegExp(sessionKey));
+
+    const authFileMatch = commandString.match(/--auth-file\s+'([^']+)'/);
+    assert.ok(authFileMatch?.[1], "expected auth file path in brokerctl command");
+    const authFilePath = authFileMatch[1];
+    const authPayload = JSON.parse(await fs.readFile(authFilePath, "utf8"));
+    assert.equal(authPayload.leaseId, approval.lease.leaseId);
+    assert.equal(authPayload.sessionKey, sessionKey);
+
     const { stdout } = await execFileAsync(process.execPath, [
       brokerctlBinPath,
       "exec",
       "--socket",
       runtime.requestSocketPath,
-      "--lease-id",
-      approval.lease.leaseId,
-      "--session-key",
-      sessionKey,
+      "--auth-file",
+      authFilePath,
     ]);
 
     assert.match(stdout, /broker-ok/);
@@ -523,6 +549,60 @@ test("brokerctl exec streams command output and consumes the lease", async () =>
     assert.equal(audit.at(-1)?.eventType, "approved_tool_result_observed");
   } finally {
     await runtime.close();
+  }
+});
+
+test("exec_lease rejects unexpected requester uid", async () => {
+  const dir = await createTempDir();
+  const requestSocketPath = path.join(dir, "request.sock");
+  const reviewSocketPath = path.join(dir, "review.sock");
+  const storeDir = path.join(dir, "store");
+  const server = new LeaseBrokerServer({
+    requestSocketPath,
+    reviewSocketPath,
+    storeDir,
+    approvalTtlSec: 900,
+    requesterUid: process.getuid(),
+    requesterGid: process.getgid(),
+    resolvePeerCredentials: async () => ({
+      uid: process.getuid() + 1,
+      gid: process.getgid(),
+      pid: process.pid,
+    }),
+  });
+
+  try {
+    await server.start();
+    const requester = new BrokerClient({ socketPath: requestSocketPath });
+    const reviewer = new BrokerClient({ socketPath: reviewSocketPath });
+    const sessionKey = "session-peer-check";
+
+    await requester.request("submit_request", {
+      sessionKey,
+      toolName: "exec_command",
+      rawCommand: "sudo echo nope",
+      sudoCommand: "sudo echo nope",
+      targetCommand: "echo nope",
+      targetHash: "sha256:peer-check",
+      reason: "",
+      riskLevel: "high",
+    });
+    const request = (await server.state.listRequestsFresh())[0];
+    const approval = await reviewer.request("approve_request", {
+      requestId: request.requestId,
+      actor: "reviewer:test",
+    });
+
+    await assert.rejects(
+      requester.execLease({
+        leaseId: approval.lease.leaseId,
+        sessionKey,
+      }),
+      /unexpected requester uid/i,
+    );
+  } finally {
+    await server.stop().catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -593,6 +673,10 @@ test("host bootstrap installer writes broker assets under a prefix", async () =>
       installHostBinPath,
       "--prefix",
       prefix,
+      "--requester-uid",
+      String(process.getuid()),
+      "--requester-gid",
+      String(process.getgid()),
     ]);
 
     const brokerConfig = await fs.readFile(
@@ -619,6 +703,8 @@ test("host bootstrap installer writes broker assets under a prefix", async () =>
     );
 
     assert.match(brokerConfig, /requestSocketPath/);
+    assert.match(brokerConfig, /requesterUid/);
+    assert.match(brokerConfig, /requesterGid/);
     assert.match(reviewdConfig, /"kind": "mattermost"/);
     assert.match(reviewdConfig, /reviewd-state\.json/);
     assert.match(reviewdUnit, /openclaw-lease-reviewd\.mjs/);

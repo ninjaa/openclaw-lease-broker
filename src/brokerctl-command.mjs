@@ -1,8 +1,10 @@
+import { createExecAuthFile } from "./exec-auth.mjs";
+
 export function shellEscape(value) {
   return `'${String(value || "").replace(/'/g, `'\"'\"'`)}'`;
 }
 
-export function buildBrokerctlExecCommand({
+export async function buildBrokerctlExecCommand({
   nodePath = process.execPath,
   brokerctlPath,
   brokerSocketPath,
@@ -31,15 +33,18 @@ export function buildBrokerctlExecCommand({
     throw new Error("missing session key");
   }
 
+  const authFilePath = await createExecAuthFile({
+    leaseId: normalizedLeaseId,
+    sessionKey: normalizedSessionKey,
+  });
+
   return [
     shellEscape(executable),
     shellEscape(brokerctl),
     "exec",
     "--socket",
     shellEscape(socket),
-    "--lease-id",
-    shellEscape(normalizedLeaseId),
-    "--session-key",
-    shellEscape(normalizedSessionKey),
+    "--auth-file",
+    shellEscape(authFilePath),
   ].join(" ");
 }

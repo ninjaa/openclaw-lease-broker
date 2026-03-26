@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { JsonLeaseBrokerState } from "./state.mjs";
 import {
   createErrorFrame,
@@ -12,6 +13,10 @@ import {
   FRAME_TYPE_STDERR,
   FRAME_TYPE_STDOUT,
 } from "./protocol.mjs";
+
+const peerUidHelperPath = fileURLToPath(
+  new URL("../bin/openclaw-lease-broker-peeruid.pl", import.meta.url),
+);
 
 function noop() {}
 
@@ -46,6 +51,75 @@ function parseStateFilter(value) {
   return states.length > 0 ? states : undefined;
 }
 
+async function applySocketPermissions(socketPath, role, requesterUid, requesterGid) {
+  if (role !== "request") {
+    await fs.chmod(socketPath, 0o600);
+    return;
+  }
+
+  if (!Number.isInteger(requesterUid) || requesterUid < 0) {
+    throw new Error("missing requester uid for request socket");
+  }
+  if (!Number.isInteger(requesterGid) || requesterGid < 0) {
+    throw new Error("missing requester gid for request socket");
+  }
+
+  const canChown =
+    typeof process.getuid === "function" &&
+    process.getuid() === 0;
+
+  if (canChown) {
+    await fs.chown(socketPath, requesterUid, requesterGid);
+  } else if (
+    typeof process.getuid === "function" &&
+    typeof process.getgid === "function" &&
+    (process.getuid() !== requesterUid || process.getgid() !== requesterGid)
+  ) {
+    throw new Error(
+      `request socket owner mismatch; run broker as root or configure current uid/gid (${requesterUid}:${requesterGid})`,
+    );
+  }
+
+  await fs.chmod(socketPath, 0o600);
+}
+
+async function readPeerCredentials(socket) {
+  return await new Promise((resolve, reject) => {
+    const child = spawn("perl", [peerUidHelperPath], {
+      stdio: ["ignore", "pipe", "pipe", socket],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) {
+        reject(
+          new Error(
+            `failed to resolve peer credentials: ${stderr.trim() || `exit ${String(code)}`}`,
+          ),
+        );
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdout);
+        resolve({
+          pid: Number(parsed?.pid),
+          uid: Number(parsed?.uid),
+          gid: Number(parsed?.gid),
+        });
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
+}
+
 export class LeaseBrokerServer {
   constructor({
     requestSocketPath,
@@ -53,6 +127,9 @@ export class LeaseBrokerServer {
     storeDir,
     auditFile = "audit.jsonl",
     approvalTtlSec = 900,
+    requesterUid,
+    requesterGid,
+    resolvePeerCredentials = readPeerCredentials,
     logger,
     now = () => Date.now(),
   }) {
@@ -61,6 +138,16 @@ export class LeaseBrokerServer {
     this.reviewSocketPath = String(reviewSocketPath || "").trim();
     this.storeDir = String(storeDir || "").trim();
     this.approvalTtlSec = Number.isInteger(Number(approvalTtlSec)) ? Number(approvalTtlSec) : 900;
+    this.requesterUid =
+      Number.isInteger(Number(requesterUid)) && Number(requesterUid) >= 0
+        ? Number(requesterUid)
+        : undefined;
+    this.requesterGid =
+      Number.isInteger(Number(requesterGid)) && Number(requesterGid) >= 0
+        ? Number(requesterGid)
+        : undefined;
+    this.resolvePeerCredentials =
+      typeof resolvePeerCredentials === "function" ? resolvePeerCredentials : readPeerCredentials;
     this.state = new JsonLeaseBrokerState({
       dir: this.storeDir,
       auditFileName: auditFile,
@@ -127,7 +214,7 @@ export class LeaseBrokerServer {
       });
     });
 
-    await fs.chmod(socketPath, role === "request" ? 0o666 : 0o600);
+    await applySocketPermissions(socketPath, role, this.requesterUid, this.requesterGid);
 
     if (role === "request") {
       this.requestServer = server;
@@ -378,6 +465,11 @@ export class LeaseBrokerServer {
   async handleExecLease(socket, id, role, params) {
     if (role !== "request") {
       throw new Error("exec_lease is only available on the requester socket");
+    }
+
+    const peer = await this.resolvePeerCredentials(socket);
+    if (peer.uid !== this.requesterUid) {
+      throw new Error(`unexpected requester uid: ${String(peer.uid)}`);
     }
 
     const leaseId = String(params?.leaseId || "").trim();

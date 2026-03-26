@@ -2,6 +2,7 @@
 
 import { DEFAULT_REQUEST_SOCKET_PATH, DEFAULT_REVIEW_SOCKET_PATH } from "../src/config.mjs";
 import { BrokerClient } from "../src/broker-client.mjs";
+import { consumeExecAuthFile } from "../src/exec-auth.mjs";
 
 function parseArgs(argv = process.argv.slice(2)) {
   const args = [...argv];
@@ -12,6 +13,7 @@ function parseArgs(argv = process.argv.slice(2)) {
     requestId: "",
     leaseId: "",
     sessionKey: "",
+    authFile: "",
     actor: "",
     ttlSec: "",
     json: false,
@@ -35,6 +37,9 @@ function parseArgs(argv = process.argv.slice(2)) {
         break;
       case "--session-key":
         parsed.sessionKey = String(args.shift() || "").trim();
+        break;
+      case "--auth-file":
+        parsed.authFile = String(args.shift() || "").trim();
         break;
       case "--actor":
         parsed.actor = String(args.shift() || "").trim();
@@ -127,8 +132,13 @@ async function main() {
       return;
     }
     case "exec": {
+      if (args.authFile) {
+        const auth = await consumeExecAuthFile(args.authFile);
+        args.leaseId = auth.leaseId;
+        args.sessionKey = auth.sessionKey;
+      }
       if (!args.leaseId || !args.sessionKey) {
-        throw new Error("exec requires --lease-id and --session-key");
+        throw new Error("exec requires --auth-file or both --lease-id and --session-key");
       }
       const exitCode = await client.execLease({
         leaseId: args.leaseId,

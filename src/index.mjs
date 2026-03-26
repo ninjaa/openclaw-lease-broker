@@ -179,7 +179,7 @@ export function createLeaseBroker(api) {
     }
 
     if (result?.status === "approved") {
-      const brokerctlCommand = buildBrokerctlExecCommand({
+      const brokerctlCommand = await buildBrokerctlExecCommand({
         brokerctlPath: config.brokerctlPath,
         brokerSocketPath: config.brokerSocketPath,
         leaseId: result.leaseId,

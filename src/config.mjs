@@ -58,6 +58,8 @@ export function defaultReviewdStateFile() {
 export function normalizeBrokerConfig(rawConfig = {}) {
   const raw = asObject(rawConfig);
   const approvalTtlSec = Number(raw.approvalTtlSec);
+  const requesterUid = Number(raw.requesterUid);
+  const requesterGid = Number(raw.requesterGid);
 
   return {
     requestSocketPath:
@@ -66,6 +68,8 @@ export function normalizeBrokerConfig(rawConfig = {}) {
     storeDir: normalizeOptionalString(raw.storeDir) || defaultBrokerStateDir(),
     auditFile: normalizeOptionalString(raw.auditFile) || "audit.jsonl",
     approvalTtlSec: Number.isInteger(approvalTtlSec) && approvalTtlSec > 0 ? approvalTtlSec : 900,
+    requesterUid: Number.isInteger(requesterUid) && requesterUid >= 0 ? requesterUid : undefined,
+    requesterGid: Number.isInteger(requesterGid) && requesterGid >= 0 ? requesterGid : undefined,
   };
 }
 
