@@ -10,6 +10,8 @@ The target architecture is:
 - `openclaw-lease-brokerd`: root-owned local broker, authoritative state, exact privileged execution
 - `openclaw-lease-brokerctl`: local admin / operator CLI
 - `openclaw-lease-reviewd`: standard operator-facing review process for explanation, classification, and transport integration
+- Mattermost-backed out-of-band review as the default shipped transport
+- Twilio WhatsApp / SMS as the next transport family, not implemented in MVP
 
 This replaces the earlier helper-backed soft-boundary prototype. The public product is no longer defined as “in-session approval plus a sudo helper.” The security boundary is the root-owned broker.
 
@@ -113,7 +115,7 @@ Responsibilities:
 
 - watch or poll broker for pending requests
 - generate a human-usable explanation for each request
-- notify a human through Mattermost or another transport
+- notify a human through a transport owned outside the OpenClaw runtime
 - accept explicit decisions
 - classify free-text replies as `yes | no | unclear` when the chosen transport needs it
 - attach explanation metadata back to the request
@@ -124,6 +126,14 @@ Critical rule:
 
 - the adapter may send explicit structured decisions to the broker
 - the broker never trusts raw OpenClaw session text
+- one free-text human reply must resolve at most one pending request
+
+MVP transport shape:
+
+- `reviewd` has its own Mattermost bot token
+- `reviewd` messages the human directly out of band, usually by DM
+- the main OpenClaw bot never receives approval authority
+- the OpenClaw runtime never gets the `reviewd` bot token
 
 If model inference is unavailable, `reviewd` must fall back to deterministic explanation templates rather than showing only raw shell text.
 
@@ -327,11 +337,16 @@ Default adapter behavior:
 - present request plus explanation to human
 - submit explicit `approve` / `deny` / `revoke`
 
-Optional adapter features:
+MVP adapter features:
 
-- Mattermost delivery
-- richer LLM reasoning
+- Mattermost DM delivery
+- free-text `yes | no | unclear` parsing outside OpenClaw
+- deterministic explanation with optional direct-provider model assistance
+
+Later adapter features:
+
 - transport-specific routing
+- Twilio WhatsApp / SMS delivery
 
 Important constraints:
 
@@ -449,7 +464,7 @@ Reasoning:
 
 - root-owned sockets, services, and state cannot be created safely by an unprivileged plugin
 - forcing a separate host bootstrap keeps the trust boundary explicit
-- manual CLI approval can still work even if Mattermost transport is not enabled yet
+- manual CLI approval remains the fallback path, but Mattermost review is installed by default in MVP
 
 The ideal ergonomic shape is not “run some mysterious thing first.” It is:
 
@@ -485,12 +500,27 @@ The ideal ergonomic shape is not “run some mysterious thing first.” It is:
 3. Broker marks the lease revoked immediately.
 4. Any later execution attempt fails closed.
 
-### Manual-First Deployment
+### Mattermost DM Approval
+
+1. Agent attempts a protected `sudo` command.
+2. Plugin submits the exact request to the broker and blocks the first attempt.
+3. `reviewd` sends a DM from its separate Mattermost bot with:
+   - the exact command
+   - summary
+   - expected effect
+   - risk note
+4. Human replies conversationally, for example `do it`.
+5. `reviewd` classifies that reply as `yes`.
+6. `reviewd` sends one structured approval to the broker for the newest matching pending request in that DM.
+7. Agent retries the same command.
+8. Broker executes the exact command once as root and returns real stdout / stderr / exit status.
+
+### Manual Fallback
 
 1. Host bootstrap installs broker + `reviewd` + CLI.
-2. `reviewd` uses deterministic explanation templates while transport wiring is still basic.
+2. `reviewd` may still be unavailable or waiting on transport setup.
 3. Reviewer uses `openclaw-lease-brokerctl list` and `approve`.
-4. System is secure and functional even before Mattermost transport is enabled.
+4. System stays functional without weakening the trust boundary.
 
 ## Security Invariants
 
@@ -532,7 +562,6 @@ Sibling ops repo:
 
 - `openclaw-lease-broker-ops`
 - per-environment configs
-- Mattermost wiring
 - provider secret projection
 - runbooks
 - smoke scripts and evidence
@@ -547,14 +576,15 @@ Sibling ops repo:
 - local admin CLI
 - exact single-use root execution
 - root-owned authoritative state
-- manual approve / deny / revoke
+- Mattermost DM review with separate bot token
+- free-text `yes | no | unclear` parsing outside OpenClaw
+- manual approve / deny / revoke fallback
 - public spec and install story
 
 ### Immediate Next Step
 
-- Mattermost notifications
-- free-text `yes | no | unclear` parsing outside OpenClaw
 - stronger explanation quality and routing
+- Twilio WhatsApp / SMS transport
 
 ### Later
 

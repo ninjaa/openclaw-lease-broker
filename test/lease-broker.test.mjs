@@ -221,6 +221,227 @@ test("reviewd annotates pending requests with human-readable explanation", async
   }
 });
 
+test("reviewd can DM a Mattermost approver and classify yes replies", async () => {
+  const runtime = await createTestRuntime();
+  const originalFetch = globalThis.fetch;
+  const createdPosts = [];
+  let pollPhase = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const text = typeof init.body === "string" ? init.body : "";
+    const pathname = new URL(String(url)).pathname;
+
+    if (pathname.endsWith("/api/v4/users/me")) {
+      return Response.json({ id: "reviewd-bot" });
+    }
+    if (pathname.endsWith("/api/v4/channels/direct")) {
+      assert.equal(text, JSON.stringify(["reviewd-bot", "owner-user"]));
+      return Response.json({ id: "dm-channel-1" });
+    }
+    if (pathname.endsWith("/api/v4/posts") && init.method === "POST") {
+      const payload = JSON.parse(text);
+      const createdAt = 1_000 + createdPosts.length;
+      createdPosts.push(payload);
+      return Response.json({
+        id: `post-${createdPosts.length}`,
+        channel_id: payload.channel_id,
+        user_id: "reviewd-bot",
+        message: payload.message,
+        create_at: createdAt,
+      });
+    }
+    if (pathname.endsWith("/api/v4/channels/dm-channel-1/posts")) {
+      pollPhase += 1;
+      const order = pollPhase === 1 ? ["post-1"] : ["post-1", "owner-reply-1"];
+      const posts = {
+        "post-1": {
+          id: "post-1",
+          channel_id: "dm-channel-1",
+          user_id: "reviewd-bot",
+          message: createdPosts[0]?.message || "",
+          create_at: 1_000,
+        },
+      };
+      if (pollPhase > 1) {
+        posts["owner-reply-1"] = {
+          id: "owner-reply-1",
+          channel_id: "dm-channel-1",
+          user_id: "owner-user",
+          message: "do it",
+          create_at: 2_000,
+        };
+      }
+      return Response.json({ order, posts });
+    }
+    throw new Error(`unexpected fetch ${String(url)} ${String(init.method || "GET")}`);
+  };
+
+  try {
+    const broker = createLeaseBroker(
+      createFakeApi({
+        pluginConfig: {
+          brokerSocketPath: runtime.requestSocketPath,
+        },
+      }),
+    );
+
+    await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "sudo id -u" },
+      },
+      { sessionKey: "session-mattermost-reviewd" },
+    );
+
+    await runReviewCycle({
+      reviewSocketPath: runtime.reviewSocketPath,
+      reviewdStateFile: path.join(runtime.dir, "reviewd-state.json"),
+      transport: {
+        kind: "mattermost",
+        baseUrl: "https://chat.example.com",
+        botToken: "reviewd-token",
+        approverUserId: "owner-user",
+        hostLabel: "dev-security",
+      },
+    });
+
+    assert.match(createdPosts[0]?.message || "", /Reply yes, no, or unclear/i);
+
+    await runReviewCycle({
+      reviewSocketPath: runtime.reviewSocketPath,
+      reviewdStateFile: path.join(runtime.dir, "reviewd-state.json"),
+      transport: {
+        kind: "mattermost",
+        baseUrl: "https://chat.example.com",
+        botToken: "reviewd-token",
+        approverUserId: "owner-user",
+        hostLabel: "dev-security",
+      },
+    });
+
+    const request = await getSingleRequest(runtime);
+    assert.equal(request.state, "approved");
+    assert.match(createdPosts.at(-1)?.message || "", /Approved\./);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await runtime.close();
+  }
+});
+
+test("one Mattermost yes reply only approves the newest pending request in the DM", async () => {
+  const runtime = await createTestRuntime();
+  const originalFetch = globalThis.fetch;
+  const createdPosts = [];
+  let pollPhase = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const text = typeof init.body === "string" ? init.body : "";
+    const pathname = new URL(String(url)).pathname;
+
+    if (pathname.endsWith("/api/v4/users/me")) {
+      return Response.json({ id: "reviewd-bot" });
+    }
+    if (pathname.endsWith("/api/v4/channels/direct")) {
+      return Response.json({ id: "dm-channel-1" });
+    }
+    if (pathname.endsWith("/api/v4/posts") && init.method === "POST") {
+      const payload = JSON.parse(text);
+      const createdAt = 1_000 + createdPosts.length * 100;
+      createdPosts.push(payload);
+      return Response.json({
+        id: `post-${createdPosts.length}`,
+        channel_id: payload.channel_id,
+        user_id: "reviewd-bot",
+        message: payload.message,
+        create_at: createdAt,
+      });
+    }
+    if (pathname.endsWith("/api/v4/channels/dm-channel-1/posts")) {
+      pollPhase += 1;
+      const order =
+        pollPhase === 1
+          ? ["post-1", "post-2"]
+          : ["post-1", "post-2", "owner-reply-1"];
+      const posts = {
+        "post-1": {
+          id: "post-1",
+          channel_id: "dm-channel-1",
+          user_id: "reviewd-bot",
+          message: createdPosts[0]?.message || "",
+          create_at: 1_000,
+        },
+        "post-2": {
+          id: "post-2",
+          channel_id: "dm-channel-1",
+          user_id: "reviewd-bot",
+          message: createdPosts[1]?.message || "",
+          create_at: 1_100,
+        },
+      };
+      if (pollPhase > 1) {
+        posts["owner-reply-1"] = {
+          id: "owner-reply-1",
+          channel_id: "dm-channel-1",
+          user_id: "owner-user",
+          message: "do it",
+          create_at: 2_000,
+        };
+      }
+      return Response.json({ order, posts });
+    }
+    throw new Error(`unexpected fetch ${String(url)} ${String(init.method || "GET")}`);
+  };
+
+  try {
+    const broker = createLeaseBroker(
+      createFakeApi({
+        pluginConfig: {
+          brokerSocketPath: runtime.requestSocketPath,
+        },
+      }),
+    );
+
+    await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "sudo id -u" },
+      },
+      { sessionKey: "session-mm-one-reply-a" },
+    );
+    await broker.onBeforeToolCall(
+      {
+        toolName: "exec_command",
+        params: { cmd: "sudo id -u" },
+      },
+      { sessionKey: "session-mm-one-reply-b" },
+    );
+
+    const reviewConfig = {
+      reviewSocketPath: runtime.reviewSocketPath,
+      reviewdStateFile: path.join(runtime.dir, "reviewd-state.json"),
+      transport: {
+        kind: "mattermost",
+        baseUrl: "https://chat.example.com",
+        botToken: "reviewd-token",
+        approverUserId: "owner-user",
+        hostLabel: "dev-security",
+      },
+    };
+
+    await runReviewCycle(reviewConfig);
+    await runReviewCycle(reviewConfig);
+    await runReviewCycle(reviewConfig);
+
+    const requests = await runtime.server.state.listRequestsFresh();
+    assert.equal(requests.length, 2);
+    const first = requests.find((request) => request.sessionKey === "session-mm-one-reply-a");
+    const second = requests.find((request) => request.sessionKey === "session-mm-one-reply-b");
+    assert.equal(first?.state, "pending");
+    assert.equal(second?.state, "approved");
+  } finally {
+    globalThis.fetch = originalFetch;
+    await runtime.close();
+  }
+});
+
 test("approved retry is rewritten to brokerctl exec", async () => {
   const runtime = await createTestRuntime();
   try {
@@ -378,6 +599,10 @@ test("host bootstrap installer writes broker assets under a prefix", async () =>
       path.join(prefix, "etc", "openclaw-lease-broker", "broker.json"),
       "utf8",
     );
+    const reviewdConfig = await fs.readFile(
+      path.join(prefix, "etc", "openclaw-lease-broker", "reviewd.json"),
+      "utf8",
+    );
     const reviewdUnit = await fs.readFile(
       path.join(prefix, "etc", "systemd", "system", "openclaw-lease-reviewd.service"),
       "utf8",
@@ -394,6 +619,8 @@ test("host bootstrap installer writes broker assets under a prefix", async () =>
     );
 
     assert.match(brokerConfig, /requestSocketPath/);
+    assert.match(reviewdConfig, /"kind": "mattermost"/);
+    assert.match(reviewdConfig, /reviewd-state\.json/);
     assert.match(reviewdUnit, /openclaw-lease-reviewd\.mjs/);
     assert.equal(brokerdBin.isFile(), true);
   } finally {

@@ -8,7 +8,8 @@ The target product shape is:
 - root-owned local broker daemon as the only approval and execution authority
 - local admin CLI for manual approve / deny / revoke
 - `reviewd` as the standard operator-facing explainer / review process
-- optional transports such as Mattermost behind `reviewd`
+- Mattermost-backed out-of-band review as the default MVP transport
+- Twilio WhatsApp / SMS as the next transport family, not implemented in MVP
 
 The source of truth is [SPEC.md](./SPEC.md).
 
@@ -53,6 +54,8 @@ There are two install steps:
 
 If only the plugin is installed, protected requests must fail closed with a clear “broker unavailable; host bootstrap required” message.
 
+In the shipped MVP, that host bootstrap also installs `reviewd` with its own Mattermost bot token and config. The OpenClaw runtime never gets the `reviewd` transport secret.
+
 ## Operator UX
 
 Nontechnical operators should not be asked to approve raw shell blindly.
@@ -87,12 +90,12 @@ Public core:
 - reviewd
 - broker CLI
 - exact single-use approvals
-- manual approve / deny / revoke
+- Mattermost DM review
+- manual approve / deny / revoke fallback
 
-Optional next layer:
+Next layer:
 
-- Mattermost or other transports
-- `yes | no | unclear` parsing outside OpenClaw
 - richer model-assisted explanation and routing
+- Twilio WhatsApp / SMS transport
 
 See [SPEC.md](./SPEC.md) for the full contract and rollout plan.

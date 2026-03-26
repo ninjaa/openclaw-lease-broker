@@ -42,11 +42,15 @@ async function main() {
     args.reviewSocketPath || config?.brokerReviewSocketPath || DEFAULT_REVIEW_SOCKET_PATH;
   const pollIntervalMs = Number(config?.pollIntervalMs || 5000);
   const notifyCommand = config?.notifyCommand || [];
+  const reviewdStateFile = config?.reviewdStateFile || "";
+  const transport = config?.transport || { kind: "" };
 
   const runOnce = async () => {
     await runReviewCycle({
       reviewSocketPath,
+      reviewdStateFile,
       notifyCommand,
+      transport,
     });
   };
 

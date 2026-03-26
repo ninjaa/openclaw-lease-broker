@@ -1,5 +1,29 @@
 export const APPROVAL_INTENTS = Object.freeze(["yes", "no", "unclear"]);
 
+const YES_PATTERNS = [
+  /^(?:yes|y)\b/,
+  /\bdo it\b/,
+  /\bgo ahead\b/,
+  /\bapprove(?:d)?\b/,
+  /\brun it\b/,
+  /\bplease do\b/,
+  /\bok(?:ay)?(?:\s+do it)?\b/,
+  /\bsounds good\b/,
+  /\blooks good\b/,
+];
+
+const NO_PATTERNS = [
+  /^(?:no|n|nope)\b/,
+  /\bdo not\b/,
+  /\bdon't\b/,
+  /\bdeny\b/,
+  /\breject\b/,
+  /\bcancel\b/,
+  /\bnot now\b/,
+  /\bnever mind\b/,
+  /\bstop\b/,
+];
+
 function extractExplicitIntentToken(value) {
   const normalized = String(value || "").trim().toLowerCase();
   if (!normalized) {
@@ -26,7 +50,16 @@ function extractExplicitIntentToken(value) {
 
 export function normalizeApprovalIntent(value) {
   const normalized = extractExplicitIntentToken(value);
-  return APPROVAL_INTENTS.includes(normalized) ? normalized : "unclear";
+  if (APPROVAL_INTENTS.includes(normalized)) {
+    return normalized;
+  }
+  if (YES_PATTERNS.some((pattern) => pattern.test(normalized))) {
+    return "yes";
+  }
+  if (NO_PATTERNS.some((pattern) => pattern.test(normalized))) {
+    return "no";
+  }
+  return "unclear";
 }
 
 export async function classifyApprovalIntent({ replyText, classifier } = {}) {

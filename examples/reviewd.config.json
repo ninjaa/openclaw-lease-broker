@@ -1,5 +1,13 @@
 {
   "brokerReviewSocketPath": "/run/openclaw-lease-broker/review.sock",
+  "reviewdStateFile": "/var/lib/openclaw-lease-broker/reviewd/reviewd-state.json",
   "pollIntervalMs": 5000,
-  "notifyCommand": []
+  "notifyCommand": [],
+  "transport": {
+    "kind": "mattermost",
+    "baseUrl": "https://chat.example.com",
+    "approverUserId": "mattermost-user-id",
+    "approverUsername": "",
+    "hostLabel": "prod pod"
+  }
 }

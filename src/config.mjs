@@ -51,6 +51,10 @@ export function defaultReviewdConfigPath() {
   return "/etc/openclaw-lease-broker/reviewd.json";
 }
 
+export function defaultReviewdStateFile() {
+  return "/var/lib/openclaw-lease-broker/reviewd/reviewd-state.json";
+}
+
 export function normalizeBrokerConfig(rawConfig = {}) {
   const raw = asObject(rawConfig);
   const approvalTtlSec = Number(raw.approvalTtlSec);

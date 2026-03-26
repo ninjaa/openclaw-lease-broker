@@ -14,7 +14,13 @@ function parseArgs(argv = process.argv.slice(2)) {
     configDir: "",
     systemdDir: "",
     stateDir: "",
+    reviewStateFile: "",
     reviewUser: "root",
+    reviewTransport: "mattermost",
+    reviewMattermostBaseUrl: "",
+    reviewMattermostApproverUserId: "",
+    reviewMattermostApproverUsername: "",
+    reviewHostLabel: "",
     printOnly: false,
   };
 
@@ -39,8 +45,26 @@ function parseArgs(argv = process.argv.slice(2)) {
       case "--state-dir":
         parsed.stateDir = String(args.shift() || "").trim();
         break;
+      case "--review-state-file":
+        parsed.reviewStateFile = String(args.shift() || "").trim();
+        break;
       case "--review-user":
         parsed.reviewUser = String(args.shift() || "").trim() || "root";
+        break;
+      case "--review-transport":
+        parsed.reviewTransport = String(args.shift() || "").trim().toLowerCase() || "mattermost";
+        break;
+      case "--review-mattermost-base-url":
+        parsed.reviewMattermostBaseUrl = String(args.shift() || "").trim();
+        break;
+      case "--review-mattermost-approver-user-id":
+        parsed.reviewMattermostApproverUserId = String(args.shift() || "").trim();
+        break;
+      case "--review-mattermost-approver-username":
+        parsed.reviewMattermostApproverUsername = String(args.shift() || "").trim();
+        break;
+      case "--review-host-label":
+        parsed.reviewHostLabel = String(args.shift() || "").trim();
         break;
       case "--print-only":
         parsed.printOnly = true;
@@ -79,12 +103,27 @@ function brokerConfigText(stateDir) {
   )}\n`;
 }
 
-function reviewdConfigText() {
+function reviewdConfigText({
+  reviewStateFile,
+  reviewTransport,
+  reviewMattermostBaseUrl,
+  reviewMattermostApproverUserId,
+  reviewMattermostApproverUsername,
+  reviewHostLabel,
+}) {
   return `${JSON.stringify(
     {
       brokerReviewSocketPath: "/run/openclaw-lease-broker/review.sock",
+      reviewdStateFile: reviewStateFile,
       pollIntervalMs: 5000,
       notifyCommand: [],
+      transport: {
+        kind: reviewTransport,
+        baseUrl: reviewMattermostBaseUrl,
+        approverUserId: reviewMattermostApproverUserId,
+        approverUsername: reviewMattermostApproverUsername,
+        hostLabel: reviewHostLabel,
+      },
     },
     null,
     2,
@@ -147,13 +186,18 @@ async function main() {
   const configDir = args.configDir || resolveUnderPrefix(args.prefix, "/etc/openclaw-lease-broker");
   const systemdDir = args.systemdDir || resolveUnderPrefix(args.prefix, "/etc/systemd/system");
   const stateDir = args.stateDir || resolveUnderPrefix(args.prefix, "/var/lib/openclaw-lease-broker");
+  const reviewStateFile =
+    args.reviewStateFile ||
+    resolveUnderPrefix(args.prefix, "/var/lib/openclaw-lease-broker/reviewd/reviewd-state.json");
 
   const plan = {
     libexecDir,
     configDir,
     systemdDir,
     stateDir,
+    reviewStateFile,
     reviewUser: args.reviewUser,
+    reviewTransport: args.reviewTransport,
   };
 
   if (args.printOnly) {
@@ -164,11 +208,29 @@ async function main() {
   await ensureDir(configDir);
   await ensureDir(systemdDir);
   await ensureDir(stateDir);
+  await ensureDir(path.dirname(reviewStateFile));
   await copyRuntimeTree(libexecDir);
 
   await fs.writeFile(path.join(configDir, "broker.json"), brokerConfigText(stateDir), "utf8");
-  await fs.writeFile(path.join(configDir, "reviewd.json"), reviewdConfigText(), "utf8");
-  await fs.writeFile(path.join(configDir, "reviewd.env"), "", "utf8");
+  await fs.writeFile(
+    path.join(configDir, "reviewd.json"),
+    reviewdConfigText({
+      reviewStateFile,
+      reviewTransport: args.reviewTransport,
+      reviewMattermostBaseUrl: args.reviewMattermostBaseUrl,
+      reviewMattermostApproverUserId: args.reviewMattermostApproverUserId,
+      reviewMattermostApproverUsername: args.reviewMattermostApproverUsername,
+      reviewHostLabel: args.reviewHostLabel,
+    }),
+    "utf8",
+  );
+  const reviewdEnvLines = ["# REVIEWD_MATTERMOST_BOT_TOKEN=..."];
+  if (process.env.REVIEWD_MATTERMOST_BOT_TOKEN) {
+    reviewdEnvLines.push(
+      `REVIEWD_MATTERMOST_BOT_TOKEN=${String(process.env.REVIEWD_MATTERMOST_BOT_TOKEN)}`,
+    );
+  }
+  await fs.writeFile(path.join(configDir, "reviewd.env"), `${reviewdEnvLines.join("\n")}\n`, "utf8");
   await fs.writeFile(
     path.join(systemdDir, "openclaw-lease-brokerd.service"),
     brokerdUnitText(libexecDir, configDir),

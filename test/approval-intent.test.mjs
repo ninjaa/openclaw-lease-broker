@@ -2,17 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { classifyApprovalIntent, normalizeApprovalIntent } from "../src/approval-intent.mjs";
 
-test("normalizeApprovalIntent only accepts yes no unclear", () => {
+test("normalizeApprovalIntent recognizes common approval and denial phrasing", () => {
   assert.equal(normalizeApprovalIntent("yes"), "yes");
   assert.equal(normalizeApprovalIntent("yes."), "yes");
   assert.equal(normalizeApprovalIntent("no"), "no");
   assert.equal(normalizeApprovalIntent("unclear"), "unclear");
-  assert.equal(normalizeApprovalIntent("approve"), "unclear");
+  assert.equal(normalizeApprovalIntent("approve"), "yes");
+  assert.equal(normalizeApprovalIntent("do it"), "yes");
+  assert.equal(normalizeApprovalIntent("don't do that"), "no");
 });
 
-test("classifyApprovalIntent uses conservative fallback when no classifier is provided", async () => {
+test("classifyApprovalIntent uses phrase-based fallback when no classifier is provided", async () => {
   assert.equal(await classifyApprovalIntent({ replyText: "yes" }), "yes");
-  assert.equal(await classifyApprovalIntent({ replyText: "do it" }), "unclear");
+  assert.equal(await classifyApprovalIntent({ replyText: "do it" }), "yes");
+  assert.equal(await classifyApprovalIntent({ replyText: "not now" }), "no");
 });
 
 test("classifyApprovalIntent reads the last explicit intent token from wrapped text", async () => {
